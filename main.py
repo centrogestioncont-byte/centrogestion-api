@@ -1056,10 +1056,25 @@ def limpiar_config_de_estado(estado):
 
 # ── Marcas de borrado ────────────────────────────────────────────────────
 def esta_borrado(marcas, campo, ident):
+    # ARREGLO 291: una marca LEVANTADA despues de enterrada ya no borra. La app
+    # lo hace desde su ARREGLO 137 (un lote gastado que revive al borrar la
+    # remesa) y este port no lo sabia: el lote revivido no llegaba al otro
+    # aparato.
     lista = (marcas or {}).get(campo)
     if not lista:
         return False
-    return any(_igual_estricto(x.get("id"), ident) for x in lista if isinstance(x, dict))
+    return any(_igual_estricto(x.get("id"), ident)
+               and not (_ts_num(x.get("revive")) > _ts_num(x.get("ts")))
+               for x in lista if isinstance(x, dict))
+
+
+def _ts_num(v):
+    return v if _es_numero(v) else 0
+
+
+def _ts_marca(m):
+    """El momento mas nuevo de una marca: enterrada en ts, levantada en revive."""
+    return max(_ts_num(m.get("ts")), _ts_num(m.get("revive")))
 
 
 def podar_borrados(estado, marcas):
@@ -1151,10 +1166,19 @@ def unir_marcas(a, b, ahora_ms=None):
                 continue
             actuales = salida.setdefault(campo, [])
             for m in marcas:
-                if not isinstance(m, dict) or not _es_numero(m.get("ts")) or m["ts"] <= corte:
+                if not isinstance(m, dict) or not _es_numero(m.get("ts")) or _ts_marca(m) <= corte:
                     continue
-                if not any(_igual_estricto(x.get("id"), m.get("id")) for x in actuales):
+                # ARREGLO 291: por id manda la mas NUEVA, no la primera, y el
+                # levantamiento viaja (ver _unirMarcasBorrado en la app).
+                previa = next((x for x in actuales
+                               if _igual_estricto(x.get("id"), m.get("id"))), None)
+                if previa is not None and _ts_marca(m) > _ts_marca(previa):
+                    actuales.remove(previa)
+                    previa = None
+                if previa is None:
                     nueva = {"id": m.get("id"), "ts": m["ts"]}
+                    if _es_numero(m.get("revive")):
+                        nueva["revive"] = m["revive"]
                     # Quien borro. Se reconstruia el diccionario a mano, asi
                     # que cualquier campo de mas se perdia por el camino —y
                     # un registro borrado ya no esta para llevar su sello.
@@ -1219,6 +1243,212 @@ def fusionar_estado(entrante, guardado, ts_entrante, ts_guardado):
     return salida
 
 
+# ── ARREGLO 291 (22/12/2026) · los saldos se SUMAN, no se reemplazan ─────
+#
+# El saldo de una cuenta y lo que queda de un lote son UN numero dentro de su
+# registro, y la fusion se queda con el registro entero mas nuevo. Dos
+# telefonos registrando a la vez sobre la misma cuenta: las dos remesas
+# quedaban y uno de los dos movimientos se perdia. Medido con este mismo
+# codigo: saldo 1.000, +100 en uno y +200 en el otro -> 1.200, no 1.300.
+#
+# Desde ahora el aparato no dice "el saldo es 1.100", dice "lo movi +100", y
+# el que suma es el servidor, bajo su candado. Cada movimiento lleva un id: si
+# el envio se repite porque se corto el internet, no se suma dos veces.
+PROTO_MOVS = 2
+CLAVE_MOVS = "_movsVistos"
+MOVS_GUARDADOS = 4000          # los que se recuerdan
+MOVS_QUE_VIAJAN = 500          # los que se le devuelven al aparato
+CAMPOS_MOV = {
+    "cuentas": ("c", ("saldo",)),
+    # Archivado primero: si un lote esta en las dos listas manda el vivo.
+    "inventarioUsdt_cerrado": ("l", ("restante", "bsRestante")),
+    "inventarioUsdt": ("l", ("restante", "bsRestante")),
+}
+
+
+def _hora_mov(ident):
+    """El id de un movimiento empieza por su hora en base 36."""
+    try:
+        return int(str(ident).split("-")[0], 36)
+    except ValueError:
+        return 0
+
+
+def _numero(v):
+    if _es_numero(v):
+        return v if v == v and abs(v) != float("inf") else None
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except ValueError:
+            return None
+    return None
+
+
+def _redondo(v):
+    v = round(v, 6)
+    return int(v) if v == int(v) else v
+
+
+def valores_mov(estado):
+    """{"c:<cuenta>:saldo": n, "l:<lote>:bsRestante": n, ...}"""
+    out = {}
+    for lista, (pre, campos) in CAMPOS_MOV.items():
+        for reg in ((estado or {}).get(lista) or []):
+            if not isinstance(reg, dict) or reg.get("id") is None:
+                continue
+            for campo in campos:
+                n = _numero(reg.get(campo))
+                if n is not None:
+                    out[pre + ":" + _clave_js(reg["id"]) + ":" + campo] = n
+    return out
+
+
+def _ya_borrado_antes(marcas, borrados):
+    """True si este movimiento viene SOLO de borrar cosas que el otro aparato
+    ya habia borrado. Sin esto, borrar la misma remesa en dos telefonos
+    devolveria el dinero dos veces."""
+    if not isinstance(borrados, list) or not borrados:
+        return False
+    for b in borrados:
+        if not isinstance(b, list) or len(b) != 2 or not esta_borrado(marcas, b[0], b[1]):
+            return False
+    return True
+
+
+def aplicar_movimientos(fusionado, guardado, movs):
+    """Pone en `fusionado` los saldos GUARDADOS mas lo que movio este aparato.
+
+    Un registro que el servidor no conocia entra con el numero que trae: ese
+    ya lleva dentro sus movimientos."""
+    guardado = guardado or {}
+    vistos = [v for v in (guardado.get(CLAVE_MOVS) or []) if isinstance(v, str)]
+    conocidos = set(vistos)
+    # Con la memoria llena, algo mas viejo que lo mas viejo que se recuerda no
+    # se puede saber si ya se sumo. No se suma: es peor contarlo dos veces.
+    suelo = min(_hora_mov(v) for v in vistos) if len(vistos) >= MOVS_GUARDADOS else 0
+    base = valores_mov(guardado)
+    suma = {}
+    for m in (movs if isinstance(movs, list) else []):
+        if not isinstance(m, dict) or not isinstance(m.get("i"), str) or m["i"] in conocidos:
+            continue
+        conocidos.add(m["i"])
+        vistos.append(m["i"])
+        if _hora_mov(m["i"]) < suelo or _ya_borrado_antes(guardado.get("_deletedMerge"), m.get("b")):
+            continue
+        for clave, d in (m.get("k") or {}).items():
+            n = _numero(d)
+            if n is not None and clave in base:
+                suma[clave] = suma.get(clave, 0) + n
+
+    final = {k: _redondo(v + suma[k]) if k in suma else v for k, v in base.items()}
+    _repartir_lo_que_falta(final, suma, fusionado)
+
+    for lista, (pre, campos) in CAMPOS_MOV.items():
+        regs = fusionado.get(lista)
+        if not isinstance(regs, list):
+            continue
+        salida = []
+        for reg in regs:
+            if isinstance(reg, dict) and reg.get("id") is not None:
+                cambios = {}
+                for campo in campos:
+                    k = pre + ":" + _clave_js(reg["id"]) + ":" + campo
+                    if k in final and _numero(reg.get(campo)) != final[k]:
+                        cambios[campo] = final[k]
+                if cambios:
+                    # Copia: el registro puede ser el MISMO objeto que esta en
+                    # `guardado`, y guardar_estado compara contra el.
+                    reg = dict(reg, **cambios)
+            salida.append(reg)
+        fusionado[lista] = salida
+    _revivir_lotes(fusionado, suma)
+    fusionado[CLAVE_MOVS] = vistos[-MOVS_GUARDADOS:]
+    return fusionado
+
+
+def _repartir_lo_que_falta(final, suma, fusionado):
+    """Dos telefonos gastaron a la vez del mismo lote y entre los dos se
+    pasaron de lo que tenia: lo que falta sale del siguiente lote (FIFO), en
+    vez de dejar un lote en negativo."""
+    lotes = [l for l in (fusionado.get("inventarioUsdt") or [])
+             if isinstance(l, dict) and l.get("id") is not None]
+    todos = {_clave_js(l["id"]): l for l in
+             list(fusionado.get("inventarioUsdt_cerrado") or []) + lotes
+             if isinstance(l, dict) and l.get("id") is not None}
+    lotes.sort(key=lambda l: (str(l.get("fechaIso") or ""), _ts_num(l.get("id"))))
+    for clave in sorted(suma):
+        if not clave.startswith("l:") or final.get(clave, 0) >= 0:
+            continue
+        _, resto = clave.split(":", 1)
+        ident, campo = resto.rsplit(":", 1)
+        falta, final[clave] = -final[clave], 0
+        origen = todos.get(ident) or {}
+        for l in lotes:
+            if falta < 0.000001:
+                break
+            if _clave_js(l["id"]) == ident or l.get("tipo") != origen.get("tipo"):
+                continue
+            # Los de venta se gastan por cuenta y moneda; los de compra, de
+            # cualquiera (el USDT es uno solo, ARREGLO 170 de la app).
+            if campo == "bsRestante" and (
+                    l.get("cuentaDestinoId") != origen.get("cuentaDestinoId")
+                    or (l.get("moneda") or "VES") != (origen.get("moneda") or "VES")):
+                continue
+            k = "l:" + _clave_js(l["id"]) + ":" + campo
+            hay = final.get(k)
+            if hay is None:
+                hay = _numero(l.get(campo)) or 0
+                if hay > 0:
+                    # Lote que el servidor no conocia: entra con lo que trae.
+                    final[k] = hay
+            usa = min(max(hay, 0), falta)
+            if usa > 0:
+                final[k] = _redondo(final[k] - usa)
+                falta -= usa
+
+
+def _revivir_lotes(fusionado, suma):
+    """Un lote archivado que recupera saldo vuelve a la lista viva. Pasa cuando
+    un aparato lo vacio y el otro, sin saberlo, le devolvio lo de una remesa
+    borrada: archivado con saldo, el FIFO no lo gasta nunca."""
+    cerrados = fusionado.get("inventarioUsdt_cerrado")
+    if not isinstance(cerrados, list):
+        return
+    vivos = {_clave_js(l["id"]) for l in (fusionado.get("inventarioUsdt") or [])
+             if isinstance(l, dict) and l.get("id") is not None}
+    quedan, vuelven = [], []
+    for l in cerrados:
+        campo = "restante" if isinstance(l, dict) and l.get("tipo") == "compra" else "bsRestante"
+        ident = _clave_js(l["id"]) if isinstance(l, dict) and l.get("id") is not None else None
+        if (ident is not None and ident not in vivos
+                and suma.get("l:" + ident + ":" + campo, 0) > 0
+                and (_numero(l.get(campo)) or 0) > 0.001):
+            vuelven.append({k: v for k, v in l.items() if k not in ("_cerrado", "_fechaCierre")})
+        else:
+            quedan.append(l)
+    if not vuelven:
+        return
+    ahora = int(time.time() * 1000)
+    marcas = {k: list(v) for k, v in (fusionado.get("_deletedMerge") or {}).items()}
+    for campo, levantar in (("inventarioUsdt", True), ("inventarioUsdt_cerrado", False)):
+        for l in vuelven:
+            viejas = [m for m in marcas.get(campo, []) if _igual_estricto(m.get("id"), l["id"])]
+            t = max([ahora] + [_ts_marca(m) + 1 for m in viejas])
+            marcas[campo] = [m for m in marcas.get(campo, []) if m not in viejas]
+            marcas[campo].append({"id": l["id"], "ts": t - 1, "revive": t} if levantar
+                                 else {"id": l["id"], "ts": t})
+    fusionado["_deletedMerge"] = marcas
+    fusionado["inventarioUsdt_cerrado"] = quedan
+    fusionado["inventarioUsdt"] = list(fusionado.get("inventarioUsdt") or []) + vuelven
+
+
+def sin_movs(estado):
+    """El estado para el aparato, y aparte los ultimos movimientos sumados."""
+    limpio = {k: v for k, v in (estado or {}).items() if k != CLAVE_MOVS}
+    return limpio, list((estado or {}).get(CLAVE_MOVS) or [])[-MOVS_QUE_VIAJAN:]
+
+
 # ── Guardado: un documento de Mongo por clave ────────────────────────────
 # No un documento gigante: asi no hay techo de tamaño, se escribe solo lo que
 # cambio, y el dia que una coleccion se abra por separado ya esta sola en su
@@ -1269,7 +1499,7 @@ def guardar_estado(nuevo, previo, ts):
     """Escribe solo las claves que cambiaron de verdad."""
     base = obtener_base()
     ops = []
-    for k in DATA_KEYS:
+    for k in list(DATA_KEYS) + [CLAVE_MOVS]:
         if k not in nuevo:
             continue
         antes = json.dumps(previo.get(k), ensure_ascii=False, sort_keys=True, default=str)
@@ -2776,7 +3006,9 @@ class Manejador(BaseHTTPRequestHandler):
                 limpiar_config_de_estado(estado)
             except PyMongoError:
                 return self._responder(503, {"ok": False, "error": "base no disponible"})
-            return self._responder(200, {"ok": True, "estado": estado, "_ts": ts})
+            estado, movs = sin_movs(estado)
+            return self._responder(200, {"ok": True, "estado": estado, "_ts": ts,
+                                         "_movsVistos": movs})
 
         if ruta == "/estado/resumen":
             # Cuantos registros hay de cada cosa, sin bajarse el bloque entero.
@@ -2792,7 +3024,7 @@ class Manejador(BaseHTTPRequestHandler):
                 limpiar_config_de_estado(estado)
             except PyMongoError:
                 return self._responder(503, {"ok": False, "error": "base no disponible"})
-            return self._responder(200, {"ok": True, "conteo": contar_estado(estado), "_ts": ts})
+            return self._responder(200, {"ok": True, "conteo": contar_estado(sin_movs(estado)[0]), "_ts": ts})
 
         if ruta == "/auditoria":
             # Cualquier sesion valida la lee: el Supervisor tiene que poder
@@ -3250,6 +3482,24 @@ class Manejador(BaseHTTPRequestHandler):
                 ts_entrante = cuerpo.get("_ts")
                 if not _es_numero(ts_entrante):
                     ts_entrante = 0
+                # ARREGLO 291: una app que todavia manda el saldo entero pisaria
+                # lo que registran las demas. 202 a proposito: es lo unico que
+                # la version vieja sabe ENSEÑAR (el aviso de arriba y el error
+                # del boton Guardar). Con un 4xx se callaba y ella seguia
+                # registrando sin saber que nada se guardaba.
+                if cuerpo.get("_proto") != PROTO_MOVS:
+                    with _candado_estado:
+                        guardado, ts_guardado = leer_estado()
+                    if not guardado:
+                        return self._responder(503, {"ok": False, "error": "base no disponible"})
+                    limpiar_config_de_estado(guardado)
+                    aviso = ("NO SE GUARDO NADA: esta app esta desactualizada. "
+                             "Cierrala, vuelve a abrirla y toca Actualizar")
+                    return self._responder(202, {
+                        "ok": True, "error": aviso, "estado": sin_movs(guardado)[0],
+                        "_ts": ts_guardado, "clavesEscritas": 0,
+                        "clavesRechazadas": [aviso], "clavesIgnoradas": [],
+                    })
                 # Candado: dos telefonos guardando a la vez tienen que
                 # fusionarse uno despues del otro, no pisarse.
                 with _candado_estado:
@@ -3268,6 +3518,7 @@ class Manejador(BaseHTTPRequestHandler):
                             "error": "todavia no se corrio la carga inicial; usa /estado/importar",
                         })
                     fusionado = fusionar_estado(entrante, guardado, ts_entrante, ts_guardado)
+                    aplicar_movimientos(fusionado, guardado, cuerpo.get("_movs"))
                     # PASO 3: el permiso decide QUE puede escribir, no solo si
                     # puede escribir. Lo que esta persona no podia tocar vuelve
                     # al valor que tenia, y solo se avisa de lo que de verdad
@@ -3296,9 +3547,11 @@ class Manejador(BaseHTTPRequestHandler):
             ignoradas = claves_ignoradas(entrante)
             if ignoradas:
                 print("[estado] claves que este servidor NO guarda: " + ", ".join(ignoradas), flush=True)
+            fusionado, movs = sin_movs(fusionado)
             return self._responder(200, {
                 "ok": True,
                 "estado": fusionado,
+                "_movsVistos": movs,
                 "_ts": ts_nuevo,
                 "clavesEscritas": escritas,
                 "clavesRechazadas": rechazadas,

@@ -66,6 +66,10 @@ jobs:
       - name: Permisos de escritura, de punta a punta
         run: python3 pruebas/permisos_e2e.py
 
+      # ARREGLO 291: dos telefonos registrando a la vez no se pisan.
+      - name: Saldos de dos aparatos a la vez
+        run: python3 pruebas/saldos.py
+
       # El sello de quien registro cada cosa. Lo que mas vigila es lo
       # contrario de lo que parece: no que se selle, sino que NO se selle de
       # mas. Un aparato manda su copia ENTERA del estado, con los registros

@@ -21,11 +21,13 @@
 
 import hashlib
 import hmac
+import base64
 import json
 import os
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
@@ -397,6 +399,22 @@ MERGE_FIELDS = [
     "traspasos", "reposiciones", "gastos_eeuu", "deudas_paul",
     "movimientosCapital", "pagosSocios", "gananciaExtra", "gastos_socios",
     "inventarioUsdt_cerrado", "cierresMes", "capital", "ajustesSaldo",
+    # 16/10/2026 · ARREGLO 151. Las cinco llegaron con el apartamento
+    # (ARREGLO 134), la mercancia (143) y los aportes (146), y se quedaron
+    # fuera de las TRES listas de aca. Sin estar en MERGE_FIELDS la lista
+    # entrante REEMPLAZA a la guardada en vez de unirse registro a registro:
+    # anadir un flete en el telefono y vender en la PC se pisarian, que es
+    # justo lo que esas dos listas separadas existen para evitar.
+    "inmuebles", "inmCuotas", "articulos", "artGastos", "aportes",
+    # 10/11/2026 · las parcelas de la mercancia (ARREGLO 226 de la app). La
+    # app la une registro a registro desde el 226; aqui faltaba, asi que la
+    # lista entrante habria reemplazado a la guardada.
+    "artCuotas",
+    # 23/10/2026 · ARREGLO 175 (PGDAS-D de la app). Competencias
+    # declaradas por mes: una por mesKey. Se fusiona registro a registro
+    # para que marcar una desde el telefono no pise las anteriores
+    # guardadas en la PC.
+    "pgdasHistorial",
 ]
 
 PODA_CATS = [
@@ -410,6 +428,16 @@ PODA_CATS = [
     # estar aca Y en _PODA_CATS del front: si solo una punta poda, el
     # servidor y los telefonos resuelven distinto el mismo conflicto.
     "capital",
+    # "cierresMes" entro en _PODA_CATS de la app el 16/09/2026, con el boton
+    # de reabrir el mes, y aqui NO. Es exactamente lo que el comentario de
+    # arriba advierte: si solo una punta poda, el servidor y los telefonos
+    # resuelven distinto el mismo conflicto. El sintoma es que reabrir un mes
+    # dura lo que tarda el siguiente guardado — el servidor devuelve el cierre
+    # podado por nadie y la pantalla vuelve a decir "Cerrado".
+    "cierresMes",
+    # ARREGLO 175 · PGDAS-D declaradas (igual que cierresMes: si la poda
+    # vive solo en una punta, el otro aparato devuelve la fila podada).
+    "pgdasHistorial",
 ]
 
 DATA_KEYS = [
@@ -441,6 +469,41 @@ DATA_KEYS = [
     # ya existia NO habia forma de cambiarlo desde la app. La apertura, las
     # comisiones del banco, el % del sueldo, los socios: todo congelado.
     "_modCampos",
+    # 16/10/2026 · ARREGLO 151, y es el MISMO fallo del 08/10 con otras cinco
+    # claves. guardar_estado() y fusionar_estado() recorren ESTA lista: lo que
+    # no este aqui viaja del navegador al servidor y el servidor lo tira, sin
+    # un solo error y sin que nada lo diga.
+    #
+    # Medido el 16/10 comparando los dos exports de la dueña, el de la PC y el
+    # del telefono: la app manda 42 claves y el servidor guardaba 37. Lo que
+    # faltaba son MODULOS ENTEROS, no un detalle:
+    #   inmuebles, inmCuotas   el apartamento y sus 28 cuotas (ARREGLO 134)
+    #   articulos, artGastos   la mercancia que compra para revender (143)
+    #   aportes                su sueldo del otro trabajo (146/147)
+    #
+    # El sintoma con el que se encontro: la PC tenia la maquina de 210 y el
+    # telefono no, y Actualizar no la traia nunca — porque en el servidor no
+    # estaba. Esos tres modulos vivian SOLO en el navegador de la PC: no
+    # estaban en Mongo, no entraban en la copia automatica (ARREGLO 103) y
+    # limpiar el cache se los habria llevado.
+    "inmuebles", "inmCuotas", "articulos", "artGastos", "aportes",
+    # 23/10/2026 · ARREGLO 175 (PGDAS-D de la app). Sin esto la lista
+    # viajaria del navegador al servidor y el servidor la tiraria con
+    # 200 silencioso — ha pasado dos veces (08/10 y 16/10).
+    "pgdasHistorial",
+    # 10/11/2026 · artCuotas, las parcelas de la mercancia (ARREGLO 226 de la
+    # app). La app la manda desde el 226 y aqui NO estaba: se tiraba con un
+    # 200, la TERCERA vez del mismo fallo (08/10, 16/10). Lo cazo claves.py
+    # comparando contra la app: "se pierden: artCuotas". Lo ya registrado en
+    # parcelas vive solo en el navegador donde se registro hasta que ese
+    # aparato vuelva a guardar con este servidor desplegado.
+    "artCuotas",
+    # 10/11/2026 · ARREGLO 240 de la app (📒 Contabilidad). La foto del capital
+    # de cada dia, indexada por fecha: con ella la app dice "con cuanto cerraste
+    # el dia". Va SOLO aqui, como histBalance: aqui se guarda entera y la union
+    # por fecha la hace la app (_MERGE_HISTORIAL). Sin esta linea viajaria y se
+    # tiraria con un 200 — la tercera vez seria (08/10, 16/10).
+    "histCapital",
 ]
 
 # ── Claves de config que viajan JUNTAS ───────────────────────────────────
@@ -450,8 +513,13 @@ DATA_KEYS = [
 # lista que _MERGE_BLOQUES en el navegador: las dos puntas tienen que
 # resolver igual el mismo conflicto.
 MERGE_BLOQUES = {
+    # "aperturaSinInteres" entra el 16/10/2026 (ARREGLO 149 de la app). Dice
+    # si el monto guardado ya viene SIN el interes pendiente de los prestamos,
+    # asi que un monto sin su bandera no se puede interpretar: fuera del
+    # bloque, la fusion podria dejar el monto de un aparato con la bandera del
+    # otro y el interes se descontaria dos veces, o ninguna.
     "config": [["aperturaUsdt", "aperturaFecha", "aperturaSaldos",
-                "aperturaTs", "aperturaBase"]],
+                "aperturaTs", "aperturaBase", "aperturaSinInteres"]],
 }
 
 RENUMERAR = ("brl", "vzla", "eeuu")
@@ -988,10 +1056,25 @@ def limpiar_config_de_estado(estado):
 
 # ── Marcas de borrado ────────────────────────────────────────────────────
 def esta_borrado(marcas, campo, ident):
+    # ARREGLO 291: una marca LEVANTADA despues de enterrada ya no borra. La app
+    # lo hace desde su ARREGLO 137 (un lote gastado que revive al borrar la
+    # remesa) y este port no lo sabia: el lote revivido no llegaba al otro
+    # aparato.
     lista = (marcas or {}).get(campo)
     if not lista:
         return False
-    return any(_igual_estricto(x.get("id"), ident) for x in lista if isinstance(x, dict))
+    return any(_igual_estricto(x.get("id"), ident)
+               and not (_ts_num(x.get("revive")) > _ts_num(x.get("ts")))
+               for x in lista if isinstance(x, dict))
+
+
+def _ts_num(v):
+    return v if _es_numero(v) else 0
+
+
+def _ts_marca(m):
+    """El momento mas nuevo de una marca: enterrada en ts, levantada en revive."""
+    return max(_ts_num(m.get("ts")), _ts_num(m.get("revive")))
 
 
 def podar_borrados(estado, marcas):
@@ -1083,10 +1166,19 @@ def unir_marcas(a, b, ahora_ms=None):
                 continue
             actuales = salida.setdefault(campo, [])
             for m in marcas:
-                if not isinstance(m, dict) or not _es_numero(m.get("ts")) or m["ts"] <= corte:
+                if not isinstance(m, dict) or not _es_numero(m.get("ts")) or _ts_marca(m) <= corte:
                     continue
-                if not any(_igual_estricto(x.get("id"), m.get("id")) for x in actuales):
+                # ARREGLO 291: por id manda la mas NUEVA, no la primera, y el
+                # levantamiento viaja (ver _unirMarcasBorrado en la app).
+                previa = next((x for x in actuales
+                               if _igual_estricto(x.get("id"), m.get("id"))), None)
+                if previa is not None and _ts_marca(m) > _ts_marca(previa):
+                    actuales.remove(previa)
+                    previa = None
+                if previa is None:
                     nueva = {"id": m.get("id"), "ts": m["ts"]}
+                    if _es_numero(m.get("revive")):
+                        nueva["revive"] = m["revive"]
                     # Quien borro. Se reconstruia el diccionario a mano, asi
                     # que cualquier campo de mas se perdia por el camino —y
                     # un registro borrado ya no esta para llevar su sello.
@@ -1151,6 +1243,212 @@ def fusionar_estado(entrante, guardado, ts_entrante, ts_guardado):
     return salida
 
 
+# ── ARREGLO 291 (22/12/2026) · los saldos se SUMAN, no se reemplazan ─────
+#
+# El saldo de una cuenta y lo que queda de un lote son UN numero dentro de su
+# registro, y la fusion se queda con el registro entero mas nuevo. Dos
+# telefonos registrando a la vez sobre la misma cuenta: las dos remesas
+# quedaban y uno de los dos movimientos se perdia. Medido con este mismo
+# codigo: saldo 1.000, +100 en uno y +200 en el otro -> 1.200, no 1.300.
+#
+# Desde ahora el aparato no dice "el saldo es 1.100", dice "lo movi +100", y
+# el que suma es el servidor, bajo su candado. Cada movimiento lleva un id: si
+# el envio se repite porque se corto el internet, no se suma dos veces.
+PROTO_MOVS = 2
+CLAVE_MOVS = "_movsVistos"
+MOVS_GUARDADOS = 4000          # los que se recuerdan
+MOVS_QUE_VIAJAN = 500          # los que se le devuelven al aparato
+CAMPOS_MOV = {
+    "cuentas": ("c", ("saldo",)),
+    # Archivado primero: si un lote esta en las dos listas manda el vivo.
+    "inventarioUsdt_cerrado": ("l", ("restante", "bsRestante")),
+    "inventarioUsdt": ("l", ("restante", "bsRestante")),
+}
+
+
+def _hora_mov(ident):
+    """El id de un movimiento empieza por su hora en base 36."""
+    try:
+        return int(str(ident).split("-")[0], 36)
+    except ValueError:
+        return 0
+
+
+def _numero(v):
+    if _es_numero(v):
+        return v if v == v and abs(v) != float("inf") else None
+    if isinstance(v, str):
+        try:
+            return float(v)
+        except ValueError:
+            return None
+    return None
+
+
+def _redondo(v):
+    v = round(v, 6)
+    return int(v) if v == int(v) else v
+
+
+def valores_mov(estado):
+    """{"c:<cuenta>:saldo": n, "l:<lote>:bsRestante": n, ...}"""
+    out = {}
+    for lista, (pre, campos) in CAMPOS_MOV.items():
+        for reg in ((estado or {}).get(lista) or []):
+            if not isinstance(reg, dict) or reg.get("id") is None:
+                continue
+            for campo in campos:
+                n = _numero(reg.get(campo))
+                if n is not None:
+                    out[pre + ":" + _clave_js(reg["id"]) + ":" + campo] = n
+    return out
+
+
+def _ya_borrado_antes(marcas, borrados):
+    """True si este movimiento viene SOLO de borrar cosas que el otro aparato
+    ya habia borrado. Sin esto, borrar la misma remesa en dos telefonos
+    devolveria el dinero dos veces."""
+    if not isinstance(borrados, list) or not borrados:
+        return False
+    for b in borrados:
+        if not isinstance(b, list) or len(b) != 2 or not esta_borrado(marcas, b[0], b[1]):
+            return False
+    return True
+
+
+def aplicar_movimientos(fusionado, guardado, movs):
+    """Pone en `fusionado` los saldos GUARDADOS mas lo que movio este aparato.
+
+    Un registro que el servidor no conocia entra con el numero que trae: ese
+    ya lleva dentro sus movimientos."""
+    guardado = guardado or {}
+    vistos = [v for v in (guardado.get(CLAVE_MOVS) or []) if isinstance(v, str)]
+    conocidos = set(vistos)
+    # Con la memoria llena, algo mas viejo que lo mas viejo que se recuerda no
+    # se puede saber si ya se sumo. No se suma: es peor contarlo dos veces.
+    suelo = min(_hora_mov(v) for v in vistos) if len(vistos) >= MOVS_GUARDADOS else 0
+    base = valores_mov(guardado)
+    suma = {}
+    for m in (movs if isinstance(movs, list) else []):
+        if not isinstance(m, dict) or not isinstance(m.get("i"), str) or m["i"] in conocidos:
+            continue
+        conocidos.add(m["i"])
+        vistos.append(m["i"])
+        if _hora_mov(m["i"]) < suelo or _ya_borrado_antes(guardado.get("_deletedMerge"), m.get("b")):
+            continue
+        for clave, d in (m.get("k") or {}).items():
+            n = _numero(d)
+            if n is not None and clave in base:
+                suma[clave] = suma.get(clave, 0) + n
+
+    final = {k: _redondo(v + suma[k]) if k in suma else v for k, v in base.items()}
+    _repartir_lo_que_falta(final, suma, fusionado)
+
+    for lista, (pre, campos) in CAMPOS_MOV.items():
+        regs = fusionado.get(lista)
+        if not isinstance(regs, list):
+            continue
+        salida = []
+        for reg in regs:
+            if isinstance(reg, dict) and reg.get("id") is not None:
+                cambios = {}
+                for campo in campos:
+                    k = pre + ":" + _clave_js(reg["id"]) + ":" + campo
+                    if k in final and _numero(reg.get(campo)) != final[k]:
+                        cambios[campo] = final[k]
+                if cambios:
+                    # Copia: el registro puede ser el MISMO objeto que esta en
+                    # `guardado`, y guardar_estado compara contra el.
+                    reg = dict(reg, **cambios)
+            salida.append(reg)
+        fusionado[lista] = salida
+    _revivir_lotes(fusionado, suma)
+    fusionado[CLAVE_MOVS] = vistos[-MOVS_GUARDADOS:]
+    return fusionado
+
+
+def _repartir_lo_que_falta(final, suma, fusionado):
+    """Dos telefonos gastaron a la vez del mismo lote y entre los dos se
+    pasaron de lo que tenia: lo que falta sale del siguiente lote (FIFO), en
+    vez de dejar un lote en negativo."""
+    lotes = [l for l in (fusionado.get("inventarioUsdt") or [])
+             if isinstance(l, dict) and l.get("id") is not None]
+    todos = {_clave_js(l["id"]): l for l in
+             list(fusionado.get("inventarioUsdt_cerrado") or []) + lotes
+             if isinstance(l, dict) and l.get("id") is not None}
+    lotes.sort(key=lambda l: (str(l.get("fechaIso") or ""), _ts_num(l.get("id"))))
+    for clave in sorted(suma):
+        if not clave.startswith("l:") or final.get(clave, 0) >= 0:
+            continue
+        _, resto = clave.split(":", 1)
+        ident, campo = resto.rsplit(":", 1)
+        falta, final[clave] = -final[clave], 0
+        origen = todos.get(ident) or {}
+        for l in lotes:
+            if falta < 0.000001:
+                break
+            if _clave_js(l["id"]) == ident or l.get("tipo") != origen.get("tipo"):
+                continue
+            # Los de venta se gastan por cuenta y moneda; los de compra, de
+            # cualquiera (el USDT es uno solo, ARREGLO 170 de la app).
+            if campo == "bsRestante" and (
+                    l.get("cuentaDestinoId") != origen.get("cuentaDestinoId")
+                    or (l.get("moneda") or "VES") != (origen.get("moneda") or "VES")):
+                continue
+            k = "l:" + _clave_js(l["id"]) + ":" + campo
+            hay = final.get(k)
+            if hay is None:
+                hay = _numero(l.get(campo)) or 0
+                if hay > 0:
+                    # Lote que el servidor no conocia: entra con lo que trae.
+                    final[k] = hay
+            usa = min(max(hay, 0), falta)
+            if usa > 0:
+                final[k] = _redondo(final[k] - usa)
+                falta -= usa
+
+
+def _revivir_lotes(fusionado, suma):
+    """Un lote archivado que recupera saldo vuelve a la lista viva. Pasa cuando
+    un aparato lo vacio y el otro, sin saberlo, le devolvio lo de una remesa
+    borrada: archivado con saldo, el FIFO no lo gasta nunca."""
+    cerrados = fusionado.get("inventarioUsdt_cerrado")
+    if not isinstance(cerrados, list):
+        return
+    vivos = {_clave_js(l["id"]) for l in (fusionado.get("inventarioUsdt") or [])
+             if isinstance(l, dict) and l.get("id") is not None}
+    quedan, vuelven = [], []
+    for l in cerrados:
+        campo = "restante" if isinstance(l, dict) and l.get("tipo") == "compra" else "bsRestante"
+        ident = _clave_js(l["id"]) if isinstance(l, dict) and l.get("id") is not None else None
+        if (ident is not None and ident not in vivos
+                and suma.get("l:" + ident + ":" + campo, 0) > 0
+                and (_numero(l.get(campo)) or 0) > 0.001):
+            vuelven.append({k: v for k, v in l.items() if k not in ("_cerrado", "_fechaCierre")})
+        else:
+            quedan.append(l)
+    if not vuelven:
+        return
+    ahora = int(time.time() * 1000)
+    marcas = {k: list(v) for k, v in (fusionado.get("_deletedMerge") or {}).items()}
+    for campo, levantar in (("inventarioUsdt", True), ("inventarioUsdt_cerrado", False)):
+        for l in vuelven:
+            viejas = [m for m in marcas.get(campo, []) if _igual_estricto(m.get("id"), l["id"])]
+            t = max([ahora] + [_ts_marca(m) + 1 for m in viejas])
+            marcas[campo] = [m for m in marcas.get(campo, []) if m not in viejas]
+            marcas[campo].append({"id": l["id"], "ts": t - 1, "revive": t} if levantar
+                                 else {"id": l["id"], "ts": t})
+    fusionado["_deletedMerge"] = marcas
+    fusionado["inventarioUsdt_cerrado"] = quedan
+    fusionado["inventarioUsdt"] = list(fusionado.get("inventarioUsdt") or []) + vuelven
+
+
+def sin_movs(estado):
+    """El estado para el aparato, y aparte los ultimos movimientos sumados."""
+    limpio = {k: v for k, v in (estado or {}).items() if k != CLAVE_MOVS}
+    return limpio, list((estado or {}).get(CLAVE_MOVS) or [])[-MOVS_QUE_VIAJAN:]
+
+
 # ── Guardado: un documento de Mongo por clave ────────────────────────────
 # No un documento gigante: asi no hay techo de tamaño, se escribe solo lo que
 # cambio, y el dia que una coleccion se abra por separado ya esta sola en su
@@ -1173,11 +1471,35 @@ def leer_estado():
     return estado, ts
 
 
+def claves_ignoradas(entrante):
+    """Las claves de datos que el aparato manda y este servidor NO guarda.
+
+    ARREGLO 151 (16/10/2026). Esto ya ha pasado DOS veces —el 08/10 con
+    histApertura, histComp y mapaBinance, y hoy con los cinco modulos nuevos—
+    y las dos veces el sintoma fue el mismo: nada. La clave viaja, el servidor
+    la tira porque no esta en DATA_KEYS, contesta 200, y el dato se queda
+    viviendo solo dentro de un navegador hasta que alguien compara dos
+    exports a mano.
+
+    Un fallo mudo cuesta una tarde (es la regla que la app ya aprendio con la
+    lectura de mercado). Asi que ahora se dice: van en la respuesta del
+    guardado y en el registro del servidor, y la proxima vez que alguien
+    anada una clave a la app y se olvide de aqui, se ve en el acto.
+
+    Se ignoran las que empiezan por "_" salvo las que SI son infraestructura
+    de la fusion, y las dos claves de sobre (`estado`, `_ts`): ninguna de esas
+    es un dato que se pierda."""
+    if not isinstance(entrante, dict):
+        return []
+    fuera = set(DATA_KEYS) | {"estado", "_ts", "_version", "_exportado", "_dispositivo"}
+    return sorted(k for k in entrante if k not in fuera)
+
+
 def guardar_estado(nuevo, previo, ts):
     """Escribe solo las claves que cambiaron de verdad."""
     base = obtener_base()
     ops = []
-    for k in DATA_KEYS:
+    for k in list(DATA_KEYS) + [CLAVE_MOVS]:
         if k not in nuevo:
             continue
         antes = json.dumps(previo.get(k), ensure_ascii=False, sort_keys=True, default=str)
@@ -1337,7 +1659,10 @@ def _escapar_regex(t):
 # llevaria dentro las trece anteriores, la de mañana esas catorce otra vez, y
 # en una semana la base no cabe. (COL_RESPALDOS se define mas abajo, con el
 # resto del motor; aqui va el literal para no mover el orden del archivo.)
-COLECCIONES_FUERA = ["sesiones", "respaldos"]
+# ARREGLO 114: las suscripciones de push son credenciales de un aparato,
+# igual que las sesiones. El respaldo se baja al telefono y se sube a la
+# nube: no tienen por que viajar ahi.
+COLECCIONES_FUERA = ["sesiones", "respaldos", "push_suscripciones", "claves"]
 CAMPOS_FUERA = {"usuarios": ["clave"]}
 
 # Colecciones que SI se respaldan pero NUNCA se restauran.
@@ -1505,6 +1830,295 @@ def arrancar_respaldo_automatico():
     return h
 
 
+# ── ARREGLO 114 · la notificacion al telefono ────────────────────────────
+#
+# Sus palabras del 11/10: "quiero que esta notificacion me llegue al telefono
+# no solo cuando yo abra la app". Un aviso dentro de la app solo existe
+# cuando ella la abre; esto lo saca al bolsillo.
+#
+# ── QUIEN DECIDE EL AVISO, que es lo que no hay que deshacer ──
+# El servidor NO calcula nada. El suelo sale de sus lotes y esa cuenta vive
+# en index.html; escribirla aqui tambien daria DOS suelos —el de la pantalla
+# y el de la notificacion— que un dia dirian cosas distintas. Seria el 34,27
+# contra 34,28 de Por cobrar, pero en un numero con el que ella publica.
+#
+# Asi que la app deja escrito el aviso ya hecho —titulo, texto y clave— en
+# una clave mas del estado, y aqui solo se reparte. Un relevo, no una
+# segunda opinion.
+#
+# ── LA CLAVE es lo que evita que suene todos los dias ──
+# Lleva los numeros redondeados: mientras la situacion siga siendo la misma,
+# es el mismo aviso y no se vuelve a mandar. Se apunta en CADA suscripcion,
+# no en el estado, porque dos aparatos pueden estar en puntos distintos —uno
+# recien suscrito no tiene por que perderse el aviso que el otro ya recibio.
+COL_PUSH = "push_suscripciones"
+PUSH_CADA_SEG = 60 * 60
+# Un aviso de hace tres dias ya no es accionable: la tasa de hoy es otra. Si
+# la app lleva tanto sin guardar, lo que toca es abrirla, no sonar.
+AVISO_VIGENCIA_HORAS = 36
+# Nada entre las diez de la noche y las siete de la manana. Una alarma que la
+# despierta se apaga para siempre, y estas valen dinero.
+PUSH_HORA_DESDE = 7
+PUSH_HORA_HASTA = 22
+ZONA_CARACAS = timezone(timedelta(hours=-4))
+
+# ── Las claves VAPID se las hace el servidor solo ──
+# Lo normal seria pedirlas en dos variables de entorno, y si estan puestas
+# mandan. Pero generarlas hace falta un ordenador con herramientas, y ella
+# trabaja desde el telefono: un arreglo que depende de que consiga una PC es
+# un arreglo que no llega. Asi que si no estan, se hacen una vez y se guardan
+# en su propia base, al lado de todo lo demas.
+#
+# Lo que puede hacer quien tenga esta clave privada es mandarle
+# notificaciones a los aparatos suscritos a SU clave publica. No abre la
+# base, no lee el estado y no entra a la sesion. Por eso vivir en Mongo es
+# suficiente; y si algun dia quiere cambiarlas, pone las variables de
+# entorno y esas ganan.
+COL_CLAVES = "claves"
+_vapid_candado = threading.Lock()
+VAPID_PUBLICA = os.environ.get("VAPID_PUBLICA", "").strip()
+VAPID_PRIVADA = os.environ.get("VAPID_PRIVADA", "").strip()
+
+
+def _b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+def _hacer_par_vapid():
+    """Un par P-256. La publica va en el formato crudo de 65 bytes que el
+    navegador espera en applicationServerKey; la privada, en PEM, que es lo
+    que lee pywebpush."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import serialization
+    k = ec.generate_private_key(ec.SECP256R1())
+    cruda = k.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint)
+    pem = k.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode("ascii")
+    return _b64u(cruda), pem
+
+
+def asegurar_vapid():
+    """Deja VAPID_PUBLICA y VAPID_PRIVADA listas. Las de entorno mandan; si no
+    hay, se leen de la base, y si tampoco, se hacen una vez.
+
+    Va bajo candado porque arranca desde el hilo del push y desde la primera
+    peticion: sin el, dos caminos a la vez harian dos pares y el aparato
+    quedaria suscrito a una clave con la que el servidor ya no firma — se
+    suscribe bien y no le llega nada, sin un solo error.
+    """
+    global VAPID_PUBLICA, VAPID_PRIVADA
+    if VAPID_PUBLICA and VAPID_PRIVADA:
+        return True
+    base = obtener_base()
+    if base is None:
+        return False
+    with _vapid_candado:
+        if VAPID_PUBLICA and VAPID_PRIVADA:
+            return True
+        doc = base[COL_CLAVES].find_one({"_id": "vapid"})
+        if doc and doc.get("publica") and doc.get("privada"):
+            VAPID_PUBLICA, VAPID_PRIVADA = doc["publica"], doc["privada"]
+            return True
+        try:
+            pub, priv = _hacer_par_vapid()
+        except BaseException as e:
+            # BaseException y no Exception: si las bindings de Rust de
+            # cryptography no cargan, lo que sale es un PanicException, que
+            # no es una Exception. Con el except estrecho, no poder generar
+            # las claves tumbaria la peticion en vez de dejar el push
+            # apagado — y el push es lo de menos al lado de que la app
+            # pueda guardar.
+            print("AVISO: no se pudieron generar las claves VAPID: %r" % e, flush=True)
+            return False
+        base[COL_CLAVES].replace_one(
+            {"_id": "vapid"},
+            {"_id": "vapid", "publica": pub, "privada": priv,
+             "creadas": ahora().isoformat()},
+            upsert=True)
+        VAPID_PUBLICA, VAPID_PRIVADA = pub, priv
+        print("Claves VAPID creadas y guardadas en la base", flush=True)
+        return True
+# El "sub" de VAPID viaja al servicio de push de Google. Por omision va la
+# direccion de la app, no un correo: no hay por que mandarle el suyo a nadie.
+VAPID_CONTACTO = os.environ.get(
+    "VAPID_CONTACTO", "https://centrogestion.pages.dev").strip()
+
+
+def push_configurado():
+    return asegurar_vapid()
+
+
+def guardar_suscripcion(usuario, sus):
+    """Una fila por aparato. El endpoint es el identificador que da el
+    navegador, asi que sirve de _id: volver a suscribir el mismo telefono
+    actualiza, no duplica."""
+    base = obtener_base()
+    if base is None:
+        return False
+    punto = str((sus or {}).get("endpoint", "")).strip()
+    claves = (sus or {}).get("keys") or {}
+    if not punto.startswith("https://") or not claves.get("p256dh") or not claves.get("auth"):
+        return False
+    base[COL_PUSH].replace_one(
+        {"_id": punto},
+        {"_id": punto, "keys": {"p256dh": str(claves["p256dh"]), "auth": str(claves["auth"])},
+         "usuario": str(usuario.get("correo", "") if isinstance(usuario, dict) else usuario or ""),
+         "alta": ahora().isoformat(), "ultimaClave": "", "ultimoEnvio": ""},
+        upsert=True)
+    return True
+
+
+def olvidar_suscripcion(punto):
+    base = obtener_base()
+    if base is None:
+        return False
+    base[COL_PUSH].delete_one({"_id": str(punto or "")})
+    return True
+
+
+def _aviso_guardado():
+    """Lo que la app dejo escrito. En COL_ESTADO cada clave es un documento:
+    {"_id": "avisoPush", "v": {...}}."""
+    base = obtener_base()
+    if base is None:
+        return None
+    doc = base[COL_ESTADO].find_one({"_id": "avisoPush"})
+    v = (doc or {}).get("v")
+    if not isinstance(v, dict):
+        return None
+    clave = str(v.get("clave", "")).strip()
+    titulo = str(v.get("titulo", "")).strip()
+    if not clave or not titulo:
+        return None
+    # Vencido: la app lleva demasiado sin guardar y el aviso puede ser de una
+    # tasa que ya cambio. Mejor callar que sonar con un numero viejo.
+    ts = v.get("ts")
+    try:
+        edad_h = (ahora().timestamp() - float(ts) / 1000.0) / 3600.0
+    except (TypeError, ValueError):
+        return None
+    if edad_h > AVISO_VIGENCIA_HORAS or edad_h < -1:
+        return None
+    return {"clave": clave, "titulo": titulo,
+            "texto": str(v.get("texto", "")).strip(), "nivel": str(v.get("nivel", ""))}
+
+
+def es_hora_de_molestar(momento=None):
+    h = (momento or ahora()).astimezone(ZONA_CARACAS).hour
+    return PUSH_HORA_DESDE <= h < PUSH_HORA_HASTA
+
+
+def _enviar_uno(sus, carga):
+    """Devuelve (ok, hay_que_borrarla). El contenido va CIFRADO de extremo a
+    extremo por el propio protocolo: Google transporta algo que no puede
+    leer. Por eso el texto del aviso puede ir dentro."""
+    from pywebpush import webpush, WebPushException
+    try:
+        webpush(
+            subscription_info={"endpoint": sus["_id"], "keys": sus.get("keys") or {}},
+            data=json.dumps(carga, ensure_ascii=False),
+            vapid_private_key=VAPID_PRIVADA,
+            vapid_claims={"sub": VAPID_CONTACTO},
+            timeout=10)
+        return True, False
+    except WebPushException as e:
+        codigo = getattr(getattr(e, "response", None), "status_code", 0)
+        # 404/410: ese aparato ya no existe —desinstalo la app, limpio los
+        # datos—. Dejarla ahi es reintentar cada hora contra la nada.
+        return False, codigo in (404, 410)
+
+
+def hacer_ronda_push(forzado=False):
+    """Manda el aviso guardado a cada aparato que no lo haya recibido ya.
+    Devuelve cuantos salieron."""
+    if not push_configurado():
+        return 0
+    base = obtener_base()
+    if base is None:
+        return 0
+    if not forzado and not es_hora_de_molestar():
+        return 0
+    aviso = _aviso_guardado()
+    if not aviso:
+        return 0
+    carga = {"titulo": aviso["titulo"], "texto": aviso["texto"],
+             "clave": aviso["clave"], "nivel": aviso["nivel"]}
+    enviados = 0
+    for sus in list(base[COL_PUSH].find({})):
+        if sus.get("ultimaClave") == aviso["clave"]:
+            continue
+        ok, borrar = _enviar_uno(sus, carga)
+        if borrar:
+            base[COL_PUSH].delete_one({"_id": sus["_id"]})
+            continue
+        if ok:
+            base[COL_PUSH].update_one(
+                {"_id": sus["_id"]},
+                {"$set": {"ultimaClave": aviso["clave"], "ultimoEnvio": ahora().isoformat()}})
+            enviados += 1
+    return enviados
+
+
+# ── ARREGLO 115 · el aviso que sale AL MOMENTO ───────────────────────────
+# Esto sustituye a ntfy, que avisaba al registrar una remesa. Su canal era
+# publico por diseno —cualquiera que supiera el nombre leia el cliente y la
+# ganancia de cada remesa— y ademas eran DOS sistemas de notificacion uno al
+# lado del otro, que es el ARREGLO 98 otra vez.
+#
+# Va por su propia puerta y no por la ronda de la hora, porque el valor de
+# este aviso es que llegue YA: sirve para que el otro aparato se entere de lo
+# que acaba de registrar este. Con una hora de retraso no avisa de nada.
+def mandar_aviso_ahora(carga, excluir=""):
+    """Manda un aviso a todos los aparatos MENOS al que lo pidio.
+
+    Excluir al que lo manda no es un detalle: ella registra desde el telefono
+    o desde la PC, y recibir en la misma pantalla la notificacion de lo que
+    acabas de escribir es ruido. Lo que hace falta es que se entere el OTRO.
+
+    Sin hora de silencio, a diferencia de la ronda: esto es el eco de algo que
+    alguien acaba de hacer, no una alarma que suena sola de madrugada.
+    """
+    if not push_configurado():
+        return 0
+    base = obtener_base()
+    if base is None:
+        return 0
+    enviados = 0
+    for sus in list(base[COL_PUSH].find({})):
+        if excluir and sus.get("_id") == excluir:
+            continue
+        ok, borrar = _enviar_uno(sus, carga)
+        if borrar:
+            base[COL_PUSH].delete_one({"_id": sus["_id"]})
+        elif ok:
+            enviados += 1
+    return enviados
+
+
+def _ronda_de_push():
+    """Igual que el respaldo: se mira cada hora en vez de dormir de golpe,
+    porque este servidor se reinicia con cada despliegue."""
+    while True:
+        try:
+            n = hacer_ronda_push()
+            if n:
+                print("Aviso mandado a %d aparato(s)" % n, flush=True)
+        except Exception as e:
+            # Un fallo aqui NO puede tumbar la API.
+            print("AVISO: no se pudo mandar la notificacion: %r" % e, flush=True)
+        time.sleep(PUSH_CADA_SEG)
+
+
+def arrancar_push_automatico():
+    h = threading.Thread(target=_ronda_de_push, name="push", daemon=True)
+    h.start()
+    return h
+
+
 # Las colecciones que la aplicacion usa de verdad. Un nombre fuera de esta
 # lista no es una coleccion que este vacia: es un nombre equivocado.
 COLECCIONES_CONOCIDAS = [COL_ESTADO, "clientes", COL_AUDITORIA] + \
@@ -1597,7 +2211,11 @@ SPOT_POR_MONEDA = {"BRL": "USDTBRL"}
 # ofrecer sin perder— eso vale de sobra. Lo que no vale es callar de donde
 # salio, y por eso cada lectura trae su "fuente" y la pantalla la enseña.
 #
-# El orden importa: Binance primero, porque es donde ella opera de verdad.
+# ARREGLO 186 · Las tres de USDT se lanzan EN PARALELO (ver _precio_spot) y
+# gana la primera que conteste - sus palabras del 26/10: "cambia las posiciones
+# segun la que responda mas rapido para que sirva al momento de calcular".
+# El orden en esta lista no decide ya quien pregunta primero (lo decide quien
+# conteste primero); solo lo ensena la pantalla al listar los fallos.
 FUENTES_BRL = [
     ("Binance", BINANCE_SPOT + "?symbol=USDTBRL"),
     ("CoinGecko", "https://api.coingecko.com/api/v3/simple/price"
@@ -1605,6 +2223,17 @@ FUENTES_BRL = [
     ("Mercado Bitcoin", "https://api.mercadobitcoin.net/api/v4/tickers"
                         "?symbols=USDT-BRL"),
 ]
+# ARREGLO 186 · AwesomeAPI como RED DE RESPALDO. Es publica, sin token, y es
+# lo que Google/Morningstar usan por detras: una tasa USD/BRL en vivo
+# (su captura del 26/10: 5,42 R$/USD cuando el P2P de USDT estaba 5,366). La
+# diferencia USDT vs USD ronda el 1% - menos preciso que una fuente USDT, pero
+# util cuando las tres USDT caen a la vez: mejor publicar con un numero del
+# dia que caer a su ultima operacion (5,02 del 20/10 - que fue el fallo
+# reportado el 26/10). Se marca con tipo:"usd" en la respuesta para que la
+# app lo distinga: el ARREGLO 183 aplica 1% al spot USDT, pero USD va 1% POR
+# ENCIMA del USDT P2P hoy, asi que la app le aplica -1% para bajarlo al P2P.
+# Decision suya del 26/10: "dale B" (margen -1% con AwesomeAPI).
+AWESOMEAPI_USD_BRL = "https://economia.awesomeapi.com.br/last/USD-BRL"
 # Mas corto que el del P2P: son tres seguidas, y si las tres se cuelgan la
 # pantalla se queda esperando. Con 4s el peor caso son 12, no 18.
 MERCADO_ESPERA_FUENTE = 4
@@ -1617,10 +2246,30 @@ MERCADO_CACHE_SEG = 300     # 5 min: ella abre la pantalla muchas veces al dia
 # preguntas a Binance, y poco para que pulsar el boton signifique algo.
 MERCADO_CACHE_FALLO_SEG = 20
 MERCADO_MAX_ANUNCIOS = 10   # de los que pasan el filtro, los 10 mejores
+# ARREGLO 182: ella pidio los SEIS PRIMEROS del tablon (los que publica el
+# API de Binance, en su orden) y la mas conveniente de esos.
+MERCADO_PRIMEROS = 6
 # Cuantos anuncios tienen que aceptar un monto para que valga como "el mercado".
 # Leer UNO es lo mismo que leer "el mejor precio del tablon", que es justo lo
 # que no sirve: publicar contra un precio que solo da una persona.
 MERCADO_MIN_ANUNCIOS = 3
+# ARREGLO 182: desviacion maxima permitida respecto a la mediana del RESTO
+# para considerar un precio como "real" (no promocionado). Los promocionados
+# en Binance P2P son anuncios inflados (comprar USDT) o deflactados (vender
+# USDT) que se ponen primero para enganchar. 4% los captura sin depender de
+# un campo 'isPromoted' que Binance cambia sin avisar.
+#
+# La mediana se calcula EXCLUYENDO el candidato, para que el propio
+# promocionado no la mueva hacia si mismo y acabe por debajo del umbral:
+# con Will-P2P 5.265 y resto 5.021-5.030, la mediana del conjunto entero
+# da 5.0265 (4.74% de desv del 5.265, por debajo de un 5% directo); la
+# mediana del resto da 5.025 (4.78%) pero con 4% ya cae claro fuera.
+#
+# Medido con sus capturas del 24/10, umbral 4% sobre mediana-sin-el-mismo:
+#   VES BUY : Themorales 1.055.000 vs ~1.004.600 -> 5.0% fuera   descarta
+#   VES SELL: MR-SIRIUS 953.989  vs ~1.005.500 -> 5.1% fuera    descarta
+#   BRL BUY : Will-P2P 5.265      vs ~5.025     -> 4.8% fuera    descarta
+MERCADO_PROMO_DESVIACION = 0.04
 # Las dos direcciones del tablon, para el sondeo de mas abajo.
 MERCADO_OTRO_LADO = {"BUY": "SELL", "SELL": "BUY"}
 
@@ -1677,6 +2326,62 @@ def _mediana(valores):
     return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2.0
 
 
+def _descartar_promocionados(precios, tolerancia=None):
+    """Quita los promocionados (precios que se alejan mucho de la mediana).
+
+    ARREGLO 182: sus palabras del 24/10 fueron "que ignore los promocionales
+    esas son tasas que no son reales". Los promocionados en Binance P2P son
+    anuncios inflados o deflactados que se ponen primero del tablon para
+    enganchar. En las capturas:
+      VES BUY : Themorales 1.055.000 (promocionado) vs resto a ~1.004.600
+      VES SELL: MR-SIRIUS 953.989 (promocionado) vs resto a ~1.005.750
+      BRL BUY : Will-P2P 5.265 (promocionado) vs resto a ~5.022
+
+    No se mira el campo 'isPromoted' de Binance porque cambia sin avisar.
+    La desviacion de la mediana captura el mismo problema sin depender de
+    como se llame el campo hoy.
+
+    Si quedan muy pocos precios la mediana no es fiable y no se filtra, para
+    no acabar con una lista vacia.
+    """
+    if tolerancia is None:
+        tolerancia = MERCADO_PROMO_DESVIACION
+    if len(precios) <= 2:
+        return list(precios)
+    sin_promo = []
+    for i, p in enumerate(precios):
+        resto = precios[:i] + precios[i + 1:]
+        med_sin_el = _mediana(resto)
+        if med_sin_el is None or med_sin_el <= 0:
+            sin_promo.append(p)
+            continue
+        if abs(p - med_sin_el) / med_sin_el <= tolerancia:
+            sin_promo.append(p)
+        # si no, es outlier -> se descarta
+    # Si el filtro se come casi todo, es que la mediana no es fiable (muchos
+    # promocionados juntos). En ese caso devolver lo original es menos malo:
+    # ella ve el numero y decide.
+    if len(sin_promo) < 2:
+        return list(precios)
+    return sin_promo
+
+
+def _mas_conveniente(precios, tipo):
+    """La tasa mas CONVENIENTE para ella segun el sentido del P2P.
+
+    ARREGLO 182: ella pidio "la tasa mas conveniente para mi segun sea
+    compra o venta".
+      BUY  = ella compra USDT (paga reales/bolivares) -> MINIMO (paga menos)
+      SELL = ella vende USDT (recibe reales/bolivares) -> MAXIMO (recibe mas)
+
+    Antes aqui iba la mediana. Con los promocionados ya fuera, el extremo
+    de los que quedan es su mejor tasa real.
+    """
+    if not precios:
+        return None
+    return min(precios) if tipo == "BUY" else max(precios)
+
+
 def _motivo_corto(v, tope=70):
     """Lo que venga, en una linea corta.
 
@@ -1706,12 +2411,13 @@ MERCADO_CABECERAS_SPOT = {
 def _precio_de(datos):
     """El precio dentro de la respuesta, venga en la forma que venga.
 
-    Cada sitio lo envuelve distinto y no hay contrato: se prueban las tres
-    formas conocidas y si ninguna encaja se devuelve nada, en vez de adivinar.
+    Cada sitio lo envuelve distinto y no hay contrato: se prueban las formas
+    conocidas y si ninguna encaja se devuelve nada, en vez de adivinar.
 
       Binance          {"price": "5.27"}
       CoinGecko        {"tether": {"brl": 5.27}}
       Mercado Bitcoin  [{"pair": "USDT-BRL", "last": "5.27"}]
+      AwesomeAPI       {"USDBRL": {"bid": "5.42", "ask": "5.43", ...}}
     """
     if isinstance(datos, list):
         datos = datos[0] if datos and isinstance(datos[0], dict) else None
@@ -1720,9 +2426,17 @@ def _precio_de(datos):
     directo = _num_o_none(datos.get("price")) or _num_o_none(datos.get("last"))
     if directo:
         return directo
+    # CoinGecko envuelve en 'tether'; AwesomeAPI envuelve en 'USDBRL'. Son
+    # dos sitios distintos y la pantalla los dice distinto, pero el precio
+    # dentro es un numero y se lee igual.
     dentro = datos.get("tether")
     if isinstance(dentro, dict):
         return _num_o_none(dentro.get("brl"))
+    dentro = datos.get("USDBRL")
+    if isinstance(dentro, dict):
+        # AwesomeAPI da bid (compra) y ask (venta). Usamos bid: es a lo que
+        # alguien COMPRA USD en Brasil, mas conservador que ask para su suelo.
+        return _num_o_none(dentro.get("bid")) or _num_o_none(dentro.get("ask"))
     return None
 
 
@@ -1749,23 +2463,62 @@ def _pedir_precio(url):
 
 
 def _precio_spot(fiat):
-    """El precio de 1 USDT en esa moneda, del primer sitio que conteste.
+    """El precio de 1 USDT en esa moneda.
 
-    Devuelve ({tasa, fuente}, "") o (None, motivo con lo que dijo CADA uno).
-    No lleva anuncios ni monto: aqui no hay anuncio que aceptar, el precio es
-    uno solo.
+    ARREGLO 186: las tres fuentes de USDT se lanzan EN PARALELO y gana la
+    primera que conteste con un precio bueno - sus palabras del 26/10: "la
+    que responda mas rapido para que sirva al momento de calcular". Antes se
+    probaban una por una: con Binance BR respondiendo 451 al instante no
+    costaba casi nada, pero con una fuente lenta o colgada se iba el
+    MERCADO_ESPERA_FUENTE entero antes de pasar a la siguiente.
+
+    Si las tres fallan, se cae a AwesomeAPI (USD/BRL): es menos precisa que
+    USDT (hoy USD = 5,42 y USDT = 5,37, ~1% arriba) pero cualquier numero
+    del dia es mejor que la ultima operacion suya de hace una semana. La
+    respuesta marca tipo:"usd" para que la app aplique su margen distinto.
+
+    Devuelve ({tasa, fuente, tipo}, "") o (None, motivo con lo que dijo CADA
+    una). No lleva anuncios ni monto: aqui no hay anuncio que aceptar, el
+    precio es uno solo.
     """
     if fiat != "BRL":
         return None, "no hay mercado de %s fuera del P2P" % fiat
-    fallos = []
-    for nombre, url in FUENTES_BRL:
-        precio, fallo = _pedir_precio(url)
-        if precio:
-            return {"tasa": round(precio, 4), "fuente": nombre}, ""
-        fallos.append("%s %s" % (nombre, fallo))
-    # Se cuentan TODAS, no solo la primera: cual conteste y cual no es
-    # justamente lo que hay que saber para decidir que hacer despues.
-    return None, " · ".join(fallos)
+    # Las tres de USDT corren en paralelo. ThreadPoolExecutor con tres hilos:
+    # una por fuente, para que la respuesta de una no espere a la otra.
+    fallos = {}
+    ganador = None
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futuros = {pool.submit(_pedir_precio, url): nombre
+                   for nombre, url in FUENTES_BRL}
+        for fut in as_completed(futuros, timeout=MERCADO_ESPERA_FUENTE + 1):
+            nombre = futuros[fut]
+            try:
+                precio, fallo = fut.result()
+            except Exception as err:
+                precio, fallo = None, "hilo: %s" % _motivo_corto(str(err), 40)
+            if precio:
+                ganador = {"tasa": round(precio, 4),
+                           "fuente": nombre, "tipo": "usdt"}
+                break  # as_completed deja los otros vivos, no pasa nada
+            fallos[nombre] = fallo
+    if ganador:
+        return ganador, ""
+    # Las que no habian terminado antes del ganador no entraron en 'fallos'.
+    # Si llegamos aqui, es que ninguna gano - 'fallos' lleva al menos las que
+    # devolvieron algo; completamos el motivo con las que no.
+    for nombre, _ in FUENTES_BRL:
+        if nombre not in fallos:
+            fallos[nombre] = "no contesto"
+    motivo_usdt = " · ".join("%s %s" % (n, fallos[n]) for n, _ in FUENTES_BRL)
+    # Red de respaldo: AwesomeAPI (USD/BRL). No es USDT, pero USD en Brasil se
+    # mueve con el real a tiempo real y el servidor publico de AwesomeAPI
+    # casi nunca cae - es lo que Morningstar/Google usan por detras. Marca
+    # tipo:"usd" para que la app no le aplique el margen P2P sobre USDT.
+    precio, fallo = _pedir_precio(AWESOMEAPI_USD_BRL)
+    if precio:
+        return ({"tasa": round(precio, 4),
+                 "fuente": "AwesomeAPI (USD)", "tipo": "usd"}, "")
+    return None, "%s · AwesomeAPI (USD) %s" % (motivo_usdt, fallo)
 
 
 def _porque_vacio(datos, fiat):
@@ -2003,9 +2756,20 @@ def _leer_mercado(fiat, tipo, monto):
     if not precios:
         return None, ("de los %d anuncios de %s, ninguno acepta %s"
                       % (len(crudo), fiat, _monto_legible(monto)))
-    precios = precios[:MERCADO_MAX_ANUNCIOS]
-    dato = {"tasa": round(_mediana(precios), 4),
-            "anuncios": len(precios), "monto": usado}
+    # ARREGLO 182 · tres cosas, en orden:
+    # 1. SOLO los 6 primeros del tablon (el orden que publica Binance). Mas
+    #    alla el mercado se diluye en anuncios de muy bajo volumen o viejos.
+    # 2. QUITAR los promocionados (desviacion > 5% de la mediana). Son tasas
+    #    infladas o deflactadas que se ponen para enganchar, no son reales.
+    # 3. De los que quedan, la MAS CONVENIENTE segun el sentido:
+    #       BUY  -> minimo (ella paga menos por USDT)
+    #       SELL -> maximo (ella recibe mas por USDT)
+    primeros = precios[:MERCADO_PRIMEROS]
+    sin_promo = _descartar_promocionados(primeros)
+    tasa_bruta = _mas_conveniente(sin_promo, tipo)
+    dato = {"tasa": round(tasa_bruta, 4),
+            "anuncios": len(sin_promo), "monto": usado,
+            "promoDescartados": len(primeros) - len(sin_promo)}
     # Solo cuando NO es el suyo: asi la app puede decirlo sin tener que
     # comparar por su cuenta, y una lectura normal no arrastra un campo de mas.
     if usado != monto:
@@ -2189,6 +2953,19 @@ class Manejador(BaseHTTPRequestHandler):
             except PyMongoError:
                 return self._responder(503, {"ok": False, "error": "base no disponible"})
 
+        # ARREGLO 114: la clave publica de VAPID. Es publica a proposito —el
+        # navegador la necesita para suscribirse— pero va detras de sesion
+        # para no publicar de gratis que este servidor manda notificaciones.
+        if ruta == "/push/clave":
+            usuario, error = self._sesion_sin_base()
+            if error:
+                return self._responder(*error)
+            return self._responder(200, {
+                "ok": True,
+                "configurado": push_configurado(),
+                "clave": VAPID_PUBLICA if push_configurado() else "",
+            })
+
         if ruta == "/clientes":
             try:
                 usuario, error = self._sesion()
@@ -2229,7 +3006,9 @@ class Manejador(BaseHTTPRequestHandler):
                 limpiar_config_de_estado(estado)
             except PyMongoError:
                 return self._responder(503, {"ok": False, "error": "base no disponible"})
-            return self._responder(200, {"ok": True, "estado": estado, "_ts": ts})
+            estado, movs = sin_movs(estado)
+            return self._responder(200, {"ok": True, "estado": estado, "_ts": ts,
+                                         "_movsVistos": movs})
 
         if ruta == "/estado/resumen":
             # Cuantos registros hay de cada cosa, sin bajarse el bloque entero.
@@ -2245,7 +3024,7 @@ class Manejador(BaseHTTPRequestHandler):
                 limpiar_config_de_estado(estado)
             except PyMongoError:
                 return self._responder(503, {"ok": False, "error": "base no disponible"})
-            return self._responder(200, {"ok": True, "conteo": contar_estado(estado), "_ts": ts})
+            return self._responder(200, {"ok": True, "conteo": contar_estado(sin_movs(estado)[0]), "_ts": ts})
 
         if ruta == "/auditoria":
             # Cualquier sesion valida la lee: el Supervisor tiene que poder
@@ -2324,6 +3103,48 @@ class Manejador(BaseHTTPRequestHandler):
         ruta = self.path.split("?")[0].rstrip("/") or "/"
         cuerpo = self._leer_json(
             CUERPO_MAXIMO_ESTADO if ruta == "/estado/importar" else CUERPO_MAXIMO)
+
+        # ARREGLO 114: el alta y la baja del aparato.
+        if ruta == "/push/suscribir":
+            usuario, error = self._sesion()
+            if error:
+                return self._responder(*error)
+            if not push_configurado():
+                return self._responder(503, {
+                    "ok": False,
+                    "error": "este servidor no tiene configuradas las claves VAPID",
+                })
+            if not isinstance(cuerpo, dict) or not guardar_suscripcion(usuario, cuerpo):
+                return self._responder(400, {"ok": False, "error": "suscripcion incompleta"})
+            return self._responder(200, {"ok": True})
+
+        if ruta == "/push/ahora":
+            usuario, error = self._sesion()
+            if error:
+                return self._responder(*error)
+            if not isinstance(cuerpo, dict):
+                return self._responder(400, {"ok": False, "error": "faltan datos"})
+            titulo = str(cuerpo.get("titulo", "")).strip()[:120]
+            if not titulo:
+                return self._responder(400, {"ok": False, "error": "falta el titulo"})
+            carga = {
+                "titulo": titulo,
+                "texto": str(cuerpo.get("texto", "")).strip()[:400],
+                "clave": str(cuerpo.get("clave", "")).strip()[:80],
+                "nivel": "info",
+            }
+            n = mandar_aviso_ahora(carga, str(cuerpo.get("excluir", "")).strip())
+            return self._responder(200, {"ok": True, "enviados": n})
+
+        if ruta == "/push/olvidar":
+            usuario, error = self._sesion()
+            if error:
+                return self._responder(*error)
+            punto = str((cuerpo or {}).get("endpoint", "")).strip() if isinstance(cuerpo, dict) else ""
+            if not punto:
+                return self._responder(400, {"ok": False, "error": "falta el endpoint"})
+            olvidar_suscripcion(punto)
+            return self._responder(200, {"ok": True})
 
         if ruta == "/auth/entrar":
             if not isinstance(cuerpo, dict):
@@ -2661,6 +3482,24 @@ class Manejador(BaseHTTPRequestHandler):
                 ts_entrante = cuerpo.get("_ts")
                 if not _es_numero(ts_entrante):
                     ts_entrante = 0
+                # ARREGLO 291: una app que todavia manda el saldo entero pisaria
+                # lo que registran las demas. 202 a proposito: es lo unico que
+                # la version vieja sabe ENSEÑAR (el aviso de arriba y el error
+                # del boton Guardar). Con un 4xx se callaba y ella seguia
+                # registrando sin saber que nada se guardaba.
+                if cuerpo.get("_proto") != PROTO_MOVS:
+                    with _candado_estado:
+                        guardado, ts_guardado = leer_estado()
+                    if not guardado:
+                        return self._responder(503, {"ok": False, "error": "base no disponible"})
+                    limpiar_config_de_estado(guardado)
+                    aviso = ("NO SE GUARDO NADA: esta app esta desactualizada. "
+                             "Cierrala, vuelve a abrirla y toca Actualizar")
+                    return self._responder(202, {
+                        "ok": True, "error": aviso, "estado": sin_movs(guardado)[0],
+                        "_ts": ts_guardado, "clavesEscritas": 0,
+                        "clavesRechazadas": [aviso], "clavesIgnoradas": [],
+                    })
                 # Candado: dos telefonos guardando a la vez tienen que
                 # fusionarse uno despues del otro, no pisarse.
                 with _candado_estado:
@@ -2679,6 +3518,7 @@ class Manejador(BaseHTTPRequestHandler):
                             "error": "todavia no se corrio la carga inicial; usa /estado/importar",
                         })
                     fusionado = fusionar_estado(entrante, guardado, ts_entrante, ts_guardado)
+                    aplicar_movimientos(fusionado, guardado, cuerpo.get("_movs"))
                     # PASO 3: el permiso decide QUE puede escribir, no solo si
                     # puede escribir. Lo que esta persona no podia tocar vuelve
                     # al valor que tenia, y solo se avisa de lo que de verdad
@@ -2701,12 +3541,21 @@ class Manejador(BaseHTTPRequestHandler):
                                      "sin permiso para: " + ", ".join(rechazadas))
                 except PyMongoError:
                     pass
+            # ARREGLO 151: lo que este servidor no sabe guardar se DICE. Ver
+            # claves_ignoradas(): callarlo es lo que dejo tres modulos enteros
+            # viviendo solo dentro de un navegador.
+            ignoradas = claves_ignoradas(entrante)
+            if ignoradas:
+                print("[estado] claves que este servidor NO guarda: " + ", ".join(ignoradas), flush=True)
+            fusionado, movs = sin_movs(fusionado)
             return self._responder(200, {
                 "ok": True,
                 "estado": fusionado,
+                "_movsVistos": movs,
                 "_ts": ts_nuevo,
                 "clavesEscritas": escritas,
                 "clavesRechazadas": rechazadas,
+                "clavesIgnoradas": ignoradas,
             })
 
         if len(partes) == 2 and partes[0] == "usuarios":
@@ -2859,6 +3708,7 @@ if __name__ == "__main__":
     # pero la API arranca igual.
     try:
         arrancar_respaldo_automatico()
+        arrancar_push_automatico()
         print("Respaldo automatico en marcha (una copia al dia)", flush=True)
     except Exception as e:
         print("AVISO: no arranco el respaldo automatico: %r" % e, flush=True)
@@ -2866,3 +3716,4 @@ if __name__ == "__main__":
     servidor = ThreadingHTTPServer(("0.0.0.0", puerto), Manejador)
     print("API escuchando en el puerto %d" % puerto, flush=True)
     servidor.serve_forever()
+

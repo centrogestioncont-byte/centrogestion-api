@@ -101,10 +101,10 @@ PUERTO = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 time.sleep(0.4)
 
-def put(testigo, estado, ts=2000):
+def put(testigo, estado, ts=2000, movs=None):
     req = urllib.request.Request(
         "http://127.0.0.1:%d/estado" % PUERTO,
-        data=json.dumps({"estado": estado, "_ts": ts}).encode(),
+        data=json.dumps({"estado": estado, "_ts": ts, "_proto": 2, "_movs": movs or []}).encode(),
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + testigo},
         method="PUT")
     try:
@@ -152,7 +152,8 @@ ok((d.get("clavesRechazadas") or []) == [],
    d.get("clavesRechazadas"))
 
 print("\n== El operador guarda su remesa y, de paso, intenta tocar todo ==")
-cod, d = put("T-OP", VENENO)
+# ARREGLO 291: el saldo ya no viaja como numero, viaja como movimiento.
+cod, d = put("T-OP", VENENO, movs=[{"i": "zz-1", "k": {"c:c1:saldo": -100}}])
 ok(cod == 200, "el guardado sale bien (su remesa SI tiene que entrar)", cod)
 ok(sorted(d.get("clavesRechazadas") or []) == ["config", "egresos", "prestamos"],
    "el servidor rechaza prestamos, egresos y config", d.get("clavesRechazadas"))

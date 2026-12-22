@@ -102,13 +102,15 @@ con_tablon([
 r = tasa("BRL", "BUY", 1000)
 ok(r is not None and r["anuncios"] == 2,
    "solo cuentan los anuncios que aceptan su monto", r)
-ok(r and abs(r["tasa"] - 5.11) < 1e-9,
-   "y el precio es la MEDIANA de esos, no el mejor de la lista", r and r["tasa"])
+# ARREGLO 182 · sus palabras: "la tasa más conveniente para mí según sea
+# compra o venta". BUY = ella compra USDT, paga reales -> MINIMO (paga menos).
+ok(r and abs(r["tasa"] - 5.10) < 1e-9,
+   "y el precio es el MINIMO (más conveniente al comprar)", r and r["tasa"])
 
-# Con tres, la mediana es la del medio.
+# Con tres BUY, el minimo (no la mediana).
 con_tablon([anuncio(5.10, 1, 9999), anuncio(5.12, 1, 9999), anuncio(5.30, 1, 9999)])
 r = tasa("BRL", "BUY", 1000)
-ok(r and r["tasa"] == 5.12, "con tres anuncios, el del medio", r and r["tasa"])
+ok(r and r["tasa"] == 5.10, "con tres anuncios BUY, el minimo", r and r["tasa"])
 
 print("\n== Un anuncio sin limites NO se supone bueno ==")
 # Sin minimo/maximo no hay forma de saber si acepta su monto. Contarlo seria
@@ -191,51 +193,64 @@ def con_fuentes(respuestas):
     return visitadas
 
 
-# Las tres formas en que cada sitio envuelve el precio.
+# Las formas en que cada sitio envuelve el precio.
 ok(main._precio_de({"price": "5.27"}) == 5.27, "se entiende la forma de Binance")
 ok(main._precio_de({"tether": {"brl": 5.2713}}) == 5.2713,
    "y la de CoinGecko, que lo mete dentro")
 ok(main._precio_de([{"pair": "USDT-BRL", "last": "5.28"}]) == 5.28,
    "y la de Mercado Bitcoin, que manda una lista")
+# ARREGLO 186 · AwesomeAPI es la red de respaldo: USD/BRL en vez de USDT/BRL,
+# util cuando las tres USDT caen a la vez.
+ok(main._precio_de({"USDBRL": {"bid": "5.42", "ask": "5.43"}}) == 5.42,
+   "y la de AwesomeAPI, que da bid/ask - se usa bid, mas conservador")
 ok(main._precio_de({"algo": "otra cosa"}) is None,
    "y una forma que no se conoce no se adivina")
 
-# Binance contesta -> se queda con Binance y no molesta a los demas.
-visitadas = con_fuentes({"binance": b'{"price":"5.27"}'})
-r, motivo = main._precio_spot("BRL")
-main.urlopen = _urlopen_guardado
-ok(r and r["tasa"] == 5.27 and r["fuente"] == "Binance",
-   "con Binance sano, el precio es el suyo", r)
-ok(len(visitadas) == 1, "y a los otros sitios ni se les pregunta", visitadas)
-
-# Binance da 451 -> sigue al siguiente.
+# ARREGLO 186 · Las tres de USDT corren en PARALELO - gana la primera que
+# conteste. Antes se probaban en orden: con una fuente lenta se perdia el
+# timeout entero antes de pasar a la siguiente. Ahora no.
 visitadas = con_fuentes({
-    "binance": HTTPError("u", 451, "Unavailable For Legal Reasons", {}, None),
+    "binance": b'{"price":"5.27"}',
     "coingecko": b'{"tether":{"brl":5.2713}}',
-})
-r, motivo = main._precio_spot("BRL")
-main.urlopen = _urlopen_guardado
-ok(r and r["tasa"] == 5.2713 and r["fuente"] == "CoinGecko",
-   "si Binance bloquea por pais, se va al siguiente sitio", r)
-ok(any("coingecko" in u for u in visitadas), "que si se le pregunta", visitadas)
-
-# Los dos primeros caen -> el tercero.
-visitadas = con_fuentes({
-    "binance": HTTPError("u", 451, "x", {}, None),
-    "coingecko": HTTPError("u", 429, "x", {}, None),
     "mercadobitcoin": b'[{"pair":"USDT-BRL","last":"5.29"}]',
 })
 r, motivo = main._precio_spot("BRL")
 main.urlopen = _urlopen_guardado
-ok(r and r["tasa"] == 5.29 and r["fuente"] == "Mercado Bitcoin",
-   "y si caen dos, el tercero", r)
+ok(r is not None and r["tipo"] == "usdt",
+   "con cualquiera sana, el precio es de USDT - no AwesomeAPI (USD)", r)
+ok(r["tasa"] in (5.27, 5.2713, 5.29),
+   "y es una de las tres - la que gano la carrera", r)
 
-# Si caen las tres, se dice lo que contesto CADA una: eso es lo que decide que
-# hacer despues, y el 451 hay que poder leerlo tal cual.
+# Binance da 451 - una de las otras dos USDT gana.
+visitadas = con_fuentes({
+    "binance": HTTPError("u", 451, "Unavailable For Legal Reasons", {}, None),
+    "coingecko": b'{"tether":{"brl":5.2713}}',
+    "mercadobitcoin": b'[{"pair":"USDT-BRL","last":"5.29"}]',
+})
+r, motivo = main._precio_spot("BRL")
+main.urlopen = _urlopen_guardado
+ok(r and r["tasa"] in (5.2713, 5.29) and r["tipo"] == "usdt",
+   "si Binance bloquea, gana otra de USDT (sigue siendo tipo usdt)", r)
+
+# Las tres USDT caen -> AwesomeAPI (red de respaldo). Es el caso del 26/10.
+visitadas = con_fuentes({
+    "binance": HTTPError("u", 451, "x", {}, None),
+    "coingecko": HTTPError("u", 429, "x", {}, None),
+    "mercadobitcoin": HTTPError("u", 500, "x", {}, None),
+    "awesomeapi": b'{"USDBRL":{"bid":"5.42","ask":"5.43"}}',
+})
+r, motivo = main._precio_spot("BRL")
+main.urlopen = _urlopen_guardado
+ok(r and r["tasa"] == 5.42 and r["fuente"] == "AwesomeAPI (USD)" and r["tipo"] == "usd",
+   "si caen las tres USDT, AwesomeAPI (USD) toma el relevo", r)
+
+# Si caen las tres USDT Y AwesomeAPI, se dice lo que contesto CADA una: eso
+# es lo que decide que hacer despues, y el 451 hay que poder leerlo tal cual.
 con_fuentes({
     "binance": HTTPError("u", 451, "x", {}, None),
     "coingecko": HTTPError("u", 403, "x", {}, None),
     "mercadobitcoin": HTTPError("u", 500, "x", {}, None),
+    "awesomeapi": HTTPError("u", 502, "x", {}, None),
 })
 r, motivo = main._precio_spot("BRL")
 main.urlopen = _urlopen_guardado
@@ -243,6 +258,8 @@ ok(r is None, "sin ninguna, no se inventa precio", r)
 ok("Binance respondio 451" in motivo, "y se lee el 451 tal cual", motivo)
 ok("CoinGecko respondio 403" in motivo and "Mercado Bitcoin respondio 500" in motivo,
    "con lo que dijo cada uno, no solo el primero", motivo)
+ok("AwesomeAPI" in motivo and "502" in motivo,
+   "y tambien lo que contesto AwesomeAPI, para no esconder que se intento", motivo)
 
 # Bolivares no tiene mercado fuera del P2P.
 r, motivo = main._precio_spot("VES")
@@ -489,7 +506,8 @@ con_tablon([anuncio(950, 1000, 999999), anuncio(957, 1000, 999999),
 r = tasa("VES", "SELL", 112000)
 ok(r and r["monto"] == 112000 and "montoPedido" not in r,
    "si su monto SI se puede tomar, no se baja ni se marca nada", r)
-ok(r and r["tasa"] == 957, "y el precio sigue siendo la mediana", r)
+# ARREGLO 182 · SELL = ella vende USDT, recibe bolivares -> MAXIMO (recibe mas).
+ok(r and r["tasa"] == 960, "y el precio es el MAXIMO (más conveniente al vender)", r)
 
 print("\n== Un lado vacio se vuelve a pedir UNA vez, con la pregunta simple ==")
 vistas = []
@@ -665,6 +683,55 @@ ok(c2.get("fiat") == "BRL" and c2.get("tradeType") == "BUY" and c2.get("asset") 
 cab2 = {k.lower(): v for k, v in capturado.get("cabeceras", {}).items()}
 ok("Mozilla" in cab2.get("user-agent", ""),
    "y con las mismas cabeceras: se prueba el cuerpo, no las dos cosas a la vez", cab2.get("user-agent"))
+
+# ARREGLO 182 · ignorar los promocionados y la mas conveniente de los 6 primeros.
+print("\n== ARREGLO 182 · promocionados fuera, la mas conveniente ==")
+
+# BRL BUY con un promocionado inflado al principio (Will-P2P: 5.265 vs mercado real 5.02).
+con_tablon([anuncio(5.265, 500, 999999), anuncio(5.021, 1000, 46400),
+            anuncio(5.022, 5000, 104797), anuncio(5.025, 1000, 50000),
+            anuncio(5.030, 1000, 50000), anuncio(5.028, 1000, 50000)])
+r = tasa("BRL", "BUY", 1000)
+ok(r and abs(r["tasa"] - 5.021) < 1e-9,
+   "BUY: el minimo despues de descartar el promocionado (5.265 fuera)", r)
+ok(r and r.get("promoDescartados") == 1,
+   "y lo dice: 1 promocionado descartado", r)
+
+# VES SELL con un promocionado deflactado (MR-SIRIUS 953.989 vs mercado 1.005.500).
+con_tablon([anuncio(953989, 20000, 4000000), anuncio(1006000, 15000, 36450000),
+            anuncio(1005500, 7000000, 36000000), anuncio(1005400, 100000, 500000),
+            anuncio(1005800, 100000, 500000), anuncio(1005600, 100000, 500000)])
+r = tasa("VES", "SELL", 112000)
+ok(r and r["tasa"] == 1006000,
+   "SELL: el maximo despues de descartar el promocionado deflactado", r)
+
+# VES BUY con un promocionado inflado (Themorales 1.055.000 vs mercado 1.004.600).
+con_tablon([anuncio(1055000, 40000, 3800000), anuncio(1004500, 1000000, 7500000),
+            anuncio(1004700, 1000000, 2506736), anuncio(1004600, 100000, 500000),
+            anuncio(1004800, 100000, 500000), anuncio(1004500, 100000, 500000)])
+r = tasa("VES", "BUY", 112000)
+ok(r and r["tasa"] == 1004500,
+   "VES BUY: el minimo despues de descartar el promocionado inflado", r)
+
+# Si TODOS los 6 primeros son parecidos (no hay promocionado), no se filtra.
+con_tablon([anuncio(5.020, 1, 999999), anuncio(5.021, 1, 999999),
+            anuncio(5.022, 1, 999999), anuncio(5.023, 1, 999999),
+            anuncio(5.024, 1, 999999), anuncio(5.025, 1, 999999)])
+r = tasa("BRL", "BUY", 1000)
+ok(r and r["tasa"] == 5.020 and r.get("promoDescartados") == 0,
+   "sin promocionados: 0 descartados, el minimo tal cual", r)
+
+# Solo se miran los 6 PRIMEROS, no el tablon entero.
+con_tablon([anuncio(5.100, 1, 999999)] * 6 + [anuncio(5.000, 1, 999999)] * 5)
+r = tasa("BRL", "BUY", 1000)
+ok(r and r["tasa"] == 5.100,
+   "solo los 6 primeros: el anuncio 7+ con mejor precio no cuenta", r)
+
+# Con 1-2 precios no filtra (la mediana no es fiable).
+con_tablon([anuncio(5.100, 1, 999999), anuncio(5.300, 1, 999999)])
+r = tasa("BRL", "BUY", 1000)
+ok(r and r["tasa"] == 5.100,
+   "con 2 precios no se filtra promocionado: no hay mediana fiable", r)
 
 print("\n" + ("FALLARON %d prueba(s)" % len(fallos) if fallos else "Todo en orden."))
 sys.exit(1 if fallos else 0)
